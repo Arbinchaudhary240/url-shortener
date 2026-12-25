@@ -12,6 +12,7 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 
 import os
 from pathlib import Path
+from urllib.parse import parse_qsl, unquote, urlparse
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
@@ -122,16 +123,62 @@ WSGI_APPLICATION = 'core.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/6.1/ref/settings/#databases
 
-DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.postgresql',
-        'NAME': os.getenv("DB_NAME"),
-        'USER': os.getenv("DB_USER"),
-        'PASSWORD': os.getenv("DB_PASSWORD"),
-        'HOST': os.getenv("DB_HOST", "localhost"),
-        'PORT': os.getenv("DB_PORT", "5432"),   
+DATABASE_URL = os.environ.get("DATABASE_URL")
+
+if DATABASE_URL:
+    try:
+        database_url = urlparse(DATABASE_URL)
+        database_port = database_url.port
+    except ValueError as error:
+        raise ImproperlyConfigured("DATABASE_URL is invalid.") from error
+
+    if database_url.scheme not in {"postgres", "postgresql"}:
+        raise ImproperlyConfigured(
+            "DATABASE_URL must use the postgres or postgresql scheme."
+        )
+
+    database_name = unquote(database_url.path.lstrip("/"))
+    if not database_url.hostname or not database_name:
+        raise ImproperlyConfigured(
+            "DATABASE_URL must include a database name and hostname."
+        )
+
+    database_options = dict(parse_qsl(database_url.query))
+    database_options.setdefault(
+        "sslmode",
+        os.environ.get("DB_SSLMODE", "require"),
+    )
+    try:
+        connection_max_age = int(os.environ.get("DB_CONN_MAX_AGE", "60"))
+    except ValueError as error:
+        raise ImproperlyConfigured(
+            "DB_CONN_MAX_AGE must be an integer."
+        ) from error
+
+    DATABASES = {
+        "default": {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": database_name,
+            "USER": unquote(database_url.username or ""),
+            "PASSWORD": unquote(database_url.password or ""),
+            "HOST": database_url.hostname,
+            "PORT": str(database_port or 5432),
+            "CONN_MAX_AGE": connection_max_age,
+            "CONN_HEALTH_CHECKS": True,
+            "OPTIONS": database_options,
+        }
     }
-}
+else:
+    DATABASES = {
+        "default": {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": os.getenv("DB_NAME"),
+            "USER": os.getenv("DB_USER"),
+            "PASSWORD": os.getenv("DB_PASSWORD"),
+            "HOST": os.getenv("DB_HOST", "localhost"),
+            "PORT": os.getenv("DB_PORT", "5432"),
+        }
+    }
 
 
 # Password validation
