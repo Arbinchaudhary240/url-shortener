@@ -3,117 +3,148 @@ from django.http import JsonResponse
 from django.core.cache import cache
 from django.db import IntegrityError ,transaction
 from django.db.models import F
-from rest_framework.decorators import api_view, authentication_classes, permission_classes
-from rest_framework.permissions import AllowAny
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
+from rest_framework.generics import CreateAPIView, GenericAPIView, RetrieveUpdateAPIView
 import logging
 from .cache import get_url_cache_key
 
 from .models import ShortURL, ClickAnalytics
-from .serializers import ShortURLSerializer
-from rest_framework.decorators import api_view, permission_classes
-from rest_framework.permissions import IsAdminUser
+from .serializers import (
+    ShortURLSerializer,
+    RegistrationSerializer,
+    UserSerializer,
+    ChangePasswordSerializer,
+)
+from rest_framework_simplejwt.tokens import RefreshToken
 
 CACHE_TTL = 60 * 60 * 24  #cache time limit 24 hrs in sec.
 MAX_CREATE_ATTEMPTS = 5
 logger = logging.getLogger(__name__)
 
 
-@api_view(['POST'])
+class RegisterView(CreateAPIView):
+    serializer_class = RegistrationSerializer
+    permission_classes = [AllowAny]
 
-@permission_classes([IsAdminUser])
 
-def create_short_url(request):
-    """
-    API endpoint to generate a shortened URL.
-    Payload: {"url": "https://example.com/long-url"}
-    """
-    original_url = request.data.get('url')
+class ProfileView(RetrieveUpdateAPIView):
+    serializer_class = UserSerializer
+    permission_classes = [IsAuthenticated]
+    http_method_names = ["get", "patch", "head", "options"]
 
-    if not original_url:
-        return Response(
-            {"detail": "URL is required."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
+    def get_object(self):
+        return self.request.user
 
-    #search in existing record if active short url already exist
-    saved_link = ShortURL.objects.filter(
-        original_url=original_url,
-        is_active=True,
-    ).first()
+    def retrieve(self, request, *args, **kwargs):
+        response = super().retrieve(request, *args, **kwargs)
+        return Response({"user": response.data}, status=response.status_code)
 
-    is_created = False
+    def update(self, request, *args, **kwargs):
+        response = super().update(request, *args, **kwargs)
+        return Response({"user": response.data}, status=response.status_code)
 
-    if saved_link is None:
-        # Validating the input url once.
-        serializer = ShortURLSerializer(data={'original_url': original_url})
+
+class ChangePasswordView(GenericAPIView):
+    serializer_class = ChangePasswordSerializer
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        request.user.set_password(serializer.validated_data["password"])
+        request.user.save(update_fields=["password"])
+        return Response({"detail": "Password changed successfully."})
 
-        for attempt in range(MAX_CREATE_ATTEMPTS):
-            
-            try:
-                with transaction.atomic():
-                    saved_link = serializer.save()
 
-                is_created = True
-                break
+class CreateShortURLView(GenericAPIView):
+    serializer_class = ShortURLSerializer
+    permission_classes = [IsAuthenticated]
 
-            except IntegrityError:
-                # checks the existing record for using after integrity error 
-                saved_link = ShortURL.objects.filter(
-                    original_url=original_url,
-                    is_active=True,
-                ).first()
+    def post(self, request, *args, **kwargs):
+        """
+        API endpoint to generate a shortened URL.
+        Payload: {"url": "https://example.com/long-url"}
+        """
+        original_url = request.data.get('url')
 
-                if saved_link is not None:  #if found and stored in saved_link and saved_link is not none
+        if not original_url:
+            return Response(
+                {"detail": "URL is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        saved_link = ShortURL.objects.filter(
+            original_url=original_url,
+            is_active=True,
+        ).first()
+
+        is_created = False
+
+        if saved_link is None:
+            serializer = self.get_serializer(data=request.data)
+            serializer.is_valid(raise_exception=True)
+
+            for attempt in range(MAX_CREATE_ATTEMPTS):
+                try:
+                    with transaction.atomic():
+                        saved_link = serializer.save()
+
+                    is_created = True
                     break
 
-                logger.warning(
-                    "Short URL creation conflict. "
-                    "Attempt %s/%s",
-                    attempt + 1,
-                    MAX_CREATE_ATTEMPTS,
-                )
+                except IntegrityError:
+                    saved_link = ShortURL.objects.filter(
+                        original_url=original_url,
+                        is_active=True,
+                    ).first()
 
-                if attempt == MAX_CREATE_ATTEMPTS - 1:
-                    logger.exception("Failed to create short url after retries.")
-                    raise
+                    if saved_link is not None:
+                        break
 
-    if saved_link is None:
-        return Response(
-            {"detail": "Unable to create short url."},
-            status=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        )
-    
-    # Pre-warm Redis cache key or creating redis key
-    cache_key = get_url_cache_key(saved_link.short_code)
+                    logger.warning(
+                        "Short URL creation conflict. Attempt %s/%s",
+                        attempt + 1,
+                        MAX_CREATE_ATTEMPTS,
+                    )
 
-    try:
-        # storing original url in redis
-        cache.set(
-            cache_key,
-            {
-                "id": saved_link.pk,
-                "original_url": saved_link.original_url,
-            },
-            timeout=CACHE_TTL,
-        )
+                    if attempt == MAX_CREATE_ATTEMPTS - 1:
+                        logger.exception("Failed to create short url after retries.")
+                        raise
 
-    except Exception:
-        logger.exception(
-            "Redis cache update failed.",
-            saved_link.short_code,
-        )
-    #combinig the current req domain and short code 
-    full_short_url = request.build_absolute_uri(f"/r/{saved_link.short_code}")
+        if saved_link is None:
+            return Response(
+                {"detail": "Unable to create short url."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
-    return Response({
-        "short_code": saved_link.short_code,
-        "original_url": saved_link.original_url,
-        'short_url': full_short_url
-    },status=(status.HTTP_201_CREATED if is_created else status.HTTP_200_OK),
-    )
+        cache_key = get_url_cache_key(saved_link.short_code)
+
+        try:
+            cache.set(
+                cache_key,
+                {
+                    "id": saved_link.pk,
+                    "original_url": saved_link.original_url,
+                },
+                timeout=CACHE_TTL,
+            )
+        except Exception:
+            logger.exception(
+                "Redis cache update failed.",
+                saved_link.short_code,
+            )
+
+        full_short_url = request.build_absolute_uri(f"/r/{saved_link.short_code}")
+
+        return Response({
+            "short_code": saved_link.short_code,
+            "original_url": saved_link.original_url,
+            "short_url": full_short_url,
+        }, status=(
+            status.HTTP_201_CREATED if is_created else status.HTTP_200_OK
+        ))
 
 def redirect_url(request, short_code):
     """

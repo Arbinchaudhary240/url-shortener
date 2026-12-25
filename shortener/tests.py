@@ -9,6 +9,7 @@ from unittest.mock import patch
 import json
 from django.contrib.auth.models import User
 from rest_framework.test import APITestCase
+from rest_framework import status
 
 # Use locmem (in-memory) cache for fast, isolated test execution without requiring a running Redis instance
 @override_settings(CACHES={
@@ -82,6 +83,12 @@ class URLShortenerTests(APITestCase):
             cached_data["original_url"],
             'https://django-project.com',
         )
+
+    def test_create_short_url_options_exposes_url_field(self):
+        response = self.client.options(reverse('create_short_url'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('url', response.data['actions']['POST'])
 
     def test_create_short_url_requires_url(self):
         response = self.client.post(
@@ -164,19 +171,31 @@ class URLShortenerTests(APITestCase):
             1,
         )
 
-    def test_create_short_url_rate_limits_anonymous_requests(self):
-        """Anonymous clients receive 429 after five requests per minute."""
-        url = reverse('create_short_url')
+    def test_create_short_url_requires_authentication(self):
+        self.client.force_authenticate(user=None)
+        response = self.client.post(
+            reverse('create_short_url'),
+            data=json.dumps({'url': 'https://example.com/anonymous'}),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 401)
+
+    def test_create_short_url_rate_limits_authenticated_requests(self):
+        """Authenticated clients receive 429 after ten requests per minute."""
         responses = []
 
         for request_number in range(11):
             responses.append(self.client.post(
-                url,
+                reverse('create_short_url'),
                 data=json.dumps({'url': f'https://example.com/{request_number}'}),
                 content_type='application/json'
             ))
 
-        self.assertEqual([response.status_code for response in responses[:10]], [201] * 10)
+        self.assertEqual(
+            [response.status_code for response in responses[:10]],
+            [201] * 10,
+        )
         self.assertEqual(responses[10].status_code, 429)
 
     def test_create_short_url_api_invalid_json(self):
@@ -314,3 +333,305 @@ class URLShortenerTests(APITestCase):
 
         self.assertEqual(response.status_code, 404)
         self.assertIsNone(cache.get(cache_key))
+
+
+@override_settings(CACHES={
+    'default': {
+        'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+    }
+})
+class AuthenticationTests(APITestCase):
+    def setUp(self):
+        cache.clear()
+        self.password = "A-very-strong-password-123!"
+        self.user = User.objects.create_user(
+            username="alice",
+            email="alice@example.com",
+            password=self.password,
+        )
+
+    def registration_payload(self, **overrides):
+        payload = {
+            "username": "bob",
+            "email": "bob@example.com",
+            "first_name": "Bob",
+            "last_name": "Example",
+            "password": "Another-strong-password-456!",
+            "password_confirm": "Another-strong-password-456!",
+        }
+        payload.update(overrides)
+        return payload
+
+    def authenticate(self):
+        response = self.client.post(
+            reverse("login"),
+            {"username": "alice", "password": self.password},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {response.json()['access']}"
+        )
+        return response
+
+    def test_registration_creates_user_and_returns_user_info(self):
+        response = self.client.post(
+            reverse("register"),
+            self.registration_payload(),
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(User.objects.filter(username="bob").exists())
+        response_data = response.json()
+        self.assertEqual(response_data["username"], "bob")
+        self.assertEqual(response_data["email"], "bob@example.com")
+        self.assertEqual(response_data["first_name"], "Bob")
+        self.assertEqual(response_data["last_name"], "Example")
+        self.assertNotIn("password", response_data)
+        self.assertNotIn("password_confirm", response_data)
+        created_user = User.objects.get(username="bob")
+        self.assertEqual(created_user.first_name, "Bob")
+        self.assertEqual(created_user.last_name, "Example")
+
+    def test_registration_rejects_duplicate_username_case_insensitively(self):
+        response = self.client.post(
+            reverse("register"),
+            self.registration_payload(username="ALICE"),
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("username", response.json())
+
+    def test_registration_rejects_duplicate_email_case_insensitively(self):
+        response = self.client.post(
+            reverse("register"),
+            self.registration_payload(email="ALICE@EXAMPLE.COM"),
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("email", response.json())
+
+    def test_registration_rejects_mismatched_passwords(self):
+        response = self.client.post(
+            reverse("register"),
+            self.registration_payload(password_confirm="different"),
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("password_confirm", response.json())
+
+    def test_registration_rejects_weak_password(self):
+        response = self.client.post(
+            reverse("register"),
+            self.registration_payload(
+                password="123",
+                password_confirm="123",
+            ),
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("password", response.json())
+
+    def test_registration_rejects_missing_malformed_fields(self):
+        for payload in (
+            {},
+            self.registration_payload(username=" "),
+            self.registration_payload(email="not-an-email"),
+        ):
+            response = self.client.post(
+                reverse("register"),
+                payload,
+                format="json",
+            )
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_login_returns_user_and_jwt_pair(self):
+        response = self.client.post(
+            reverse("login"),
+            {"username": "alice", "password": self.password},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn("access", response.json())
+        self.assertIn("refresh", response.json())
+
+    def test_auth_endpoints_expose_serializer_fields_in_options(self):
+        register_response = self.client.options(reverse("register"))
+        login_response = self.client.options(reverse("login"))
+
+        self.assertEqual(register_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(login_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            set(register_response.data["actions"]["POST"]),
+            {
+                "username",
+                "email",
+                "first_name",
+                "last_name",
+                "password",
+                "password_confirm",
+            },
+        )
+        self.assertEqual(
+            set(login_response.data["actions"]["POST"]),
+            {"username", "password"},
+        )
+
+    def test_login_rejects_missing_fields_unknown_user_and_wrong_password(self):
+        invalid_payloads = (
+            {},
+            {"username": "alice"},
+            {"password": self.password},
+        )
+        for payload in invalid_payloads:
+            response = self.client.post(
+                reverse("login"),
+                payload,
+                format="json",
+            )
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+        invalid_credentials = (
+            {"username": "nobody", "password": self.password},
+            {"username": "alice", "password": "wrong-password"},
+        )
+        for payload in invalid_credentials:
+            response = self.client.post(
+                reverse("login"),
+                payload,
+                format="json",
+            )
+            self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_inactive_user_cannot_login(self):
+        self.user.is_active = False
+        self.user.save(update_fields=["is_active"])
+
+        response = self.client.post(
+            reverse("login"),
+            {"username": "alice", "password": self.password},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertIn("no active account", str(response.json()).lower())
+
+    def test_profile_requires_authentication_and_returns_user(self):
+        response = self.client.get(reverse("profile"))
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        self.authenticate()
+        response = self.client.get(reverse("profile"))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json()["user"]["username"], "alice")
+
+    def test_profile_partial_update_cannot_change_privileged_fields(self):
+        self.authenticate()
+
+        response = self.client.patch(
+            reverse("profile"),
+            {
+                "username": "alice-new",
+                "first_name": "Alice",
+                "last_name": "Example",
+                "email": "changed@example.com",
+                "is_staff": True,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json()["user"]["first_name"], "Alice")
+        self.assertEqual(response.json()["user"]["username"], "alice-new")
+        self.assertEqual(
+            response.json()["user"]["email"],
+            "alice@example.com",
+        )
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.username, "alice-new")
+        self.assertEqual(self.user.email, "alice@example.com")
+        self.assertFalse(self.user.is_staff)
+
+    def test_profile_rejects_username_taken_by_another_user(self):
+        User.objects.create_user(
+            username="other",
+            email="other@example.com",
+            password=self.password,
+        )
+        self.authenticate()
+
+        response = self.client.patch(
+            reverse("profile"),
+            {"username": "other"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("username", response.json())
+
+    def test_invalid_bearer_token_is_rejected(self):
+        self.client.credentials(HTTP_AUTHORIZATION="Bearer not-a-token")
+
+        response = self.client.get(reverse("profile"))
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_change_password_validates_old_password_and_updates_it(self):
+        self.authenticate()
+
+        response = self.client.post(
+            reverse("change_password"),
+            {
+                "old_password": "incorrect",
+                "password": "A-new-strong-password-789!",
+                "password_confirm": "A-new-strong-password-789!",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("old_password", response.json())
+
+        response = self.client.post(
+            reverse("change_password"),
+            {
+                "old_password": self.password,
+                "password": "A-new-strong-password-789!",
+                "password_confirm": "A-new-strong-password-789!",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password("A-new-strong-password-789!"))
+
+    def test_change_password_rejects_mismatch_and_weak_password(self):
+        self.authenticate()
+        
+        mismatch = self.client.post(
+            reverse("change_password"),
+            {
+                "old_password": self.registration_payload()["password"],
+                "password": "A-new-strong-password-789!",
+                "password_confirm": "different",
+            },
+            format="json",
+        )
+        self.assertEqual(mismatch.status_code, status.HTTP_400_BAD_REQUEST)
+
+        weak = self.client.post(
+            reverse("change_password"),
+            {
+                "old_password": self.password,
+                "password": "123",
+                "password_confirm": "123",
+            },
+            format="json",
+        )
+        self.assertEqual(weak.status_code, status.HTTP_400_BAD_REQUEST)
