@@ -9,6 +9,7 @@ A high-throughput Django URL shortener with Redis caching, click analytics, and 
 - API endpoint to shorten a URL
 - Redirect endpoint for visiting shortened links
 - Click analytics stored per shortened URL
+- React frontend for account access, profile editing, and link shortening
 - Docker support for local development and demo setup
 
 ## Tech Stack
@@ -24,6 +25,7 @@ A high-throughput Django URL shortener with Redis caching, click analytics, and 
 
 - `core/` — Django project settings and URL configuration
 - `shortener/` — URL shortening app, serializers, views, cache helpers, and models
+- `frontend/` — React/Vite single-page application
 - `manage.py` — Django management entry point
 - `requirements.txt` — Python dependencies
 - `docker-compose.yml` — Docker services for app, PostgreSQL, and Redis
@@ -31,6 +33,25 @@ A high-throughput Django URL shortener with Redis caching, click analytics, and 
 - `example.env` — environment variable template
 
 ## API Endpoints
+
+### Authentication
+
+- `POST /api/auth/register/`
+- `POST /api/auth/login/`
+- `GET /api/auth/profile/`
+- `PATCH /api/auth/profile/`
+- `POST /api/auth/change-password/`
+- `POST /api/auth/token/refresh/`
+
+Protected endpoints require:
+
+```text
+Authorization: Bearer <access-token>
+```
+
+The registration endpoint returns the created user; users sign in separately to
+receive JWT access and refresh tokens. URL creation and profile operations
+require an authenticated account.
 
 ### Create a short URL
 
@@ -119,6 +140,16 @@ DB_HOST=localhost
 DB_PORT=5432
 ```
 
+### Production PostgreSQL
+
+The project uses PostgreSQL. For a managed production database, set
+`DATABASE_URL` in the hosting provider's environment/secret settings; it takes
+precedence over the separate `DB_*` values. Use a provider's PostgreSQL
+connection URL and keep it out of source control. SSL defaults to required for
+`DATABASE_URL`; add or set `DB_SSLMODE` if the provider specifies another mode.
+The existing `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, and `DB_PORT`
+variables remain available for local and Docker Compose use.
+
 ### 5. Create the database and run migrations
 
 ```bash
@@ -135,6 +166,29 @@ python manage.py runserver
 The app will be available at:
 
 - http://127.0.0.1:8000/
+
+### Start the React frontend
+
+Install Node.js 20.19+ (or 22.12+), start Django as above, then open a second
+terminal:
+
+```powershell
+Set-Location frontend
+npm install
+npm run dev
+```
+
+Open the Vite URL shown in the terminal (normally http://localhost:5173/). The
+development server proxies API requests to `http://127.0.0.1:8000`. To use
+another backend, create `frontend/.env.local` and set:
+
+```env
+VITE_DJANGO_URL=http://127.0.0.1:8000
+```
+
+The frontend includes an informational home page, registration and login,
+profile editing, password changes, and authenticated URL shortening. JWTs are
+kept in `sessionStorage`; plans and payment functionality are not included.
 
 ## Docker Setup
 
