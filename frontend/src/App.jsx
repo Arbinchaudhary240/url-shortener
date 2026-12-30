@@ -147,7 +147,7 @@ function RegisterPage() {
     setError("");
     setBusy(true);
     try {
-      await apiRequest("/api/auth/register/", {
+      await apiRequest("/api/auth/register", {
         method: "POST",
         body: form,
         authenticated: false,
