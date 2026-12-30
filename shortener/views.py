@@ -3,6 +3,7 @@ from django.http import JsonResponse
 from django.core.cache import cache
 from django.db import IntegrityError ,transaction
 from django.db.models import F
+from redis.exceptions import RedisError
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
@@ -130,9 +131,9 @@ class CreateShortURLView(GenericAPIView):
                 },
                 timeout=CACHE_TTL,
             )
-        except Exception:
+        except RedisError:
             logger.exception(
-                "Redis cache update failed.",
+                "Redis cache update failed for short code %s.",
                 saved_link.short_code,
             )
 
@@ -151,7 +152,14 @@ def redirect_url(request, short_code):
     Handles redirection with Redis Cache-Aside & atomic click tracking.
     """
     cache_key = f"url:{short_code}"
-    cached_data = cache.get(cache_key)
+    try:
+        cached_data = cache.get(cache_key)
+    except RedisError:
+        logger.exception(
+            "Redis cache lookup failed for short code %s; falling back to the database.",
+            short_code,
+        )
+        cached_data = None
 
     if cached_data is not None:
         # Cache hit: Fetch object
@@ -165,14 +173,20 @@ def redirect_url(request, short_code):
         short_url_id = url_code.pk
         target_url = url_code.original_url
 
-        cache.set(
-            cache_key,
-            {
-                "id": short_url_id,
-                "original_url": target_url,
-            },
-            timeout=CACHE_TTL
-        )
+        try:
+            cache.set(
+                cache_key,
+                {
+                    "id": short_url_id,
+                    "original_url": target_url,
+                },
+                timeout=CACHE_TTL
+            )
+        except RedisError:
+            logger.exception(
+                "Redis cache update failed for short code %s.",
+                short_code,
+            )
 
     # Extract visitor IP
     ip = request.META.get('HTTP_X_FORWARDED_FOR')

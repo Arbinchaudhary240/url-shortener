@@ -8,6 +8,7 @@ from shortener.models import ShortURL, ClickAnalytics, generate_short_code
 from unittest.mock import patch
 import json
 from django.contrib.auth.models import User
+from redis.exceptions import RedisError
 from rest_framework.test import APITestCase
 from rest_framework import status
 
@@ -86,6 +87,31 @@ class URLShortenerTests(APITestCase):
         self.assertEqual(
             cached_data["original_url"],
             'https://django-project.com',
+        )
+
+    def test_create_short_url_succeeds_when_cache_write_fails(self):
+        cache_set = cache.set
+
+        def fail_url_cache_write(key, *args, **kwargs):
+            if key.startswith("url:"):
+                raise RedisError("Redis unavailable")
+            return cache_set(key, *args, **kwargs)
+
+        with patch(
+            "shortener.views.cache.set",
+            side_effect=fail_url_cache_write,
+        ):
+            response = self.client.post(
+                reverse("create_short_url"),
+                {"url": "https://cache-unavailable.example.com"},
+                format="json",
+            )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(
+            ShortURL.objects.filter(
+                original_url="https://cache-unavailable.example.com",
+            ).exists()
         )
 
     def test_create_short_url_options_exposes_url_field(self):
@@ -254,6 +280,27 @@ class URLShortenerTests(APITestCase):
         self.assertEqual(
             cached_data["original_url"],
             self.original_url,
+        )
+
+    def test_redirection_succeeds_when_cache_is_unavailable(self):
+        with (
+            patch("shortener.views.cache.get", side_effect=RedisError),
+            patch("shortener.views.cache.set", side_effect=RedisError),
+        ):
+            response = self.client.get(
+                reverse(
+                    "redirect_url",
+                    kwargs={"short_code": self.short_url_obj.short_code},
+                )
+            )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.url, self.original_url)
+        self.short_url_obj.refresh_from_db()
+        self.assertEqual(self.short_url_obj.clicks_count, 1)
+        self.assertEqual(
+            ClickAnalytics.objects.filter(short_url=self.short_url_obj).count(),
+            1,
         )
 
     def test_redirection_cache_hit(self):
