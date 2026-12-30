@@ -1,8 +1,16 @@
 {
   "rewrites": [
     {
+      "source": "/api/:path*/",
+      "destination": "https://url-shortener-production-9fe1.up.railway.app/api/:path*/"
+    },
+    {
       "source": "/api/:path*",
       "destination": "https://url-shortener-production-9fe1.up.railway.app/api/:path*"
+    },
+    {
+      "source": "/r/:path*/",
+      "destination": "https://url-shortener-production-9fe1.up.railway.app/r/:path*/"
     },
     {
       "source": "/r/:path*",
