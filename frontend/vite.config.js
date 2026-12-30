@@ -9,8 +9,14 @@ export default defineConfig(({ mode }) => {
     plugins: [react()],
     server: {
       proxy: {
-        "/api": djangoUrl,
-        "/r/": djangoUrl,
+        "/api": {
+          target: djangoUrl,
+          changeOrigin: false,
+        },
+        "/r/": {
+          target: djangoUrl,
+          changeOrigin: false,
+        },
       },
     },
   };
