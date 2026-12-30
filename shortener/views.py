@@ -136,7 +136,7 @@ class CreateShortURLView(GenericAPIView):
                 saved_link.short_code,
             )
 
-        full_short_url = request.build_absolute_uri(f"/r/{saved_link.short_code}")
+        full_short_url = request.build_absolute_uri(f"/r/{saved_link.short_code}/")
 
         return Response({
             "short_code": saved_link.short_code,

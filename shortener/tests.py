@@ -60,6 +60,10 @@ class URLShortenerTests(APITestCase):
             data['original_url'],
             'https://django-project.com'
         )
+        self.assertEqual(
+            data['short_url'],
+            f"http://testserver/r/{data['short_code']}/",
+        )
 
         # Get the created ShortURL from the database
         short_url = ShortURL.objects.get(
